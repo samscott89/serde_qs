@@ -297,6 +297,10 @@ impl<'qs> Parser<'qs> {
                     if let Some(key) = maybe_key {
                         let root_map = expect_map(root, self.index)?;
                         self.insert_unique(root_map, key, value)?;
+                    } else if let ParsedValue::Map(root_map) = root {
+                        // e.g. `foo=1&=2`: the empty key is a real entry
+                        // of the root map
+                        self.insert_unique(root_map, Key::empty_key(), value)?;
                     } else {
                         self.append_value(root, value)?;
                     }
@@ -498,13 +502,17 @@ impl<'qs> Parser<'qs> {
     /// this is not a compatible operation.
     fn append_value(&self, entry: &mut ParsedValue<'qs>, value: ParsedValue<'qs>) -> Result<()> {
         match entry {
-            ParsedValue::Map(m) => {
-                // if this is a map, we'll insert the value as a new map entry
-                // with an empty key
-                let entry = m
-                    .entry(Key::empty_key())
-                    .or_insert(ParsedValue::Uninitialized);
-                self.append_value(entry, value)?;
+            ParsedValue::Map(_) => {
+                // A key cannot be both a nested map and a plain value.
+                // This used to silently insert the value under an empty
+                // key (`a[b]=1&a=2` parsed as `{"a": {"b": "1", "": "2"}}`)
+                // while the reverse order (`a=2&a[b]=1`) was an error.
+                // The root empty-key case (`foo=1&=2`) is handled by the
+                // caller, which inserts the empty key explicitly.
+                return Err(super::Error::parse_err(
+                    "invalid input: the same key is used for both a value and a nested map",
+                    self.index,
+                ));
             }
             ParsedValue::Sequence(parsed_values) => {
                 // if the value is a sequence, we can just push the new value
@@ -703,6 +711,30 @@ mod test {
                 .contains("invalid input: the same key is used for both a value and a sequence"),
             "got: {}",
             parse_err
+        );
+    }
+
+    #[test]
+    fn parse_value_and_nested_map_same_key() {
+        // Both orders are invalid; the first used to silently parse as
+        // `{"a": {"b": "1", "": "2"}}`.
+        for input in [&b"a[b]=1&a=2"[..], b"a=2&a[b]=1", b"a[b]=1&a", b"a&a[b]=1"] {
+            let parse_err = parse(input, DEFAULT_CONFIG).unwrap_err();
+            assert!(
+                parse_err.to_string().contains("nested map"),
+                "input {:?} got: {}",
+                String::from_utf8_lossy(input),
+                parse_err
+            );
+        }
+        // A genuine empty key at the root still works.
+        assert_eq!(
+            parse(b"foo=1&=2", DEFAULT_CONFIG).unwrap(),
+            map([("foo", "1"), ("", "2")])
+        );
+        assert_eq!(
+            parse(b"=foo", DEFAULT_CONFIG).unwrap(),
+            ParsedValue::String(Cow::Borrowed(b"foo"))
         );
     }
 
